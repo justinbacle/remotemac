@@ -396,10 +396,10 @@ type presenter interface {
 	present(frame *videoFrame) outputKind
 }
 
-// stripPresenter shows one horizontal strip of a High Performance picture: the Mac
-// cuts the picture into bands, one RTP stream each, and the screen stacks them.
+// stripPresenter shows one High Performance picture cut into horizontal strips: the Mac
+// sends a band per RTP stream and the screen joins them into one texture.
 type stripPresenter interface {
-	presentStrip(frame *videoFrame, band, bands, y int) outputKind
+	presentStrips(frames []*videoFrame, bands int) outputKind
 }
 
 // videoEventKind is what a stream tells its session.
@@ -466,10 +466,12 @@ type videoStream struct {
 	started bool
 	snap    videoStats
 	last    time.Time
-	// stripPending holds the latest strip of each band, with the RTP timestamp it
-	// belongs to: the bands of one picture share it, so a picture reaches the
-	// screen in one draw even when the network delivers the bands out of order.
+	// stripPending holds the latest strip of each band. The Mac skips a band whose
+	// content did not change, so a picture is joined from the newest strip of each
+	// band rather than waiting for all four of one RTP timestamp.
 	stripPending [16]pendingStrip
+	stripLast    time.Time
+	stripShown   int64
 }
 
 // pendingStrip is one decoded band waiting for the rest of its picture.
@@ -660,6 +662,7 @@ func (s *videoStream) reopen(format *media.VideoFormat) {
 	s.dec = nil
 	s.format = format
 	s.access.Unlock()
+	s.resetStrips()
 	if old != nil {
 		old.close()
 	}
@@ -755,12 +758,7 @@ func (s *videoStream) show(frame *videoFrame, unit *media.VideoAccessUnit) {
 		if !ready {
 			return
 		}
-		for band := 0; band < unit.Bands; band++ {
-			picture := batch[band]
-			if result := strips.presentStrip(picture, band, unit.Bands, band*picture.Height); result != outputNone {
-				output = result
-			}
-		}
+		output = strips.presentStrips(batch[:unit.Bands], unit.Bands)
 	} else {
 		output = s.out.present(frame)
 	}
@@ -780,9 +778,13 @@ func (s *videoStream) show(frame *videoFrame, unit *media.VideoAccessUnit) {
 	}
 }
 
-// addStrip files one decoded band and, once every band of its picture is there,
-// returns the strips in band order. The bands share the RTP timestamp, so a picture
-// completes even when the network delivers its strips out of order.
+// stripPresentInterval is the least time between two joined pictures: the Mac sends
+// strips faster than the screen shows them.
+const stripPresentInterval = 16 * time.Millisecond
+
+// addStrip files one decoded band and returns the strips to join when a newer picture
+// should be shown. The Mac skips a band whose content did not change, so a picture is
+// the newest strip of every band, not necessarily four strips of one RTP timestamp.
 func (s *videoStream) addStrip(band int, timestamp int64, bands int, frame *videoFrame) ([16]*videoFrame, bool) {
 	var batch [16]*videoFrame
 	s.access.Lock()
@@ -792,15 +794,31 @@ func (s *videoStream) addStrip(band int, timestamp int64, bands int, frame *vide
 	}
 	s.stripPending[band] = pendingStrip{timestamp: timestamp, frame: frame}
 	for index := 0; index < bands; index++ {
-		if s.stripPending[index].frame == nil || s.stripPending[index].timestamp != timestamp {
+		if s.stripPending[index].frame == nil {
 			return batch, false
 		}
 	}
+	if timestamp <= s.stripShown || time.Since(s.stripLast) < stripPresentInterval {
+		return batch, false
+	}
 	for index := 0; index < bands; index++ {
 		batch[index] = s.stripPending[index].frame
-		s.stripPending[index] = pendingStrip{}
 	}
+	s.stripLast, s.stripShown = time.Now(), timestamp
 	return batch, true
+}
+
+// resetStrips drops the strips of a picture that changed size or codec.
+func (s *videoStream) resetStrips() {
+	s.access.Lock()
+	defer s.access.Unlock()
+	for index, pending := range s.stripPending {
+		if pending.frame != nil {
+			pending.frame.free()
+			s.stripPending[index] = pendingStrip{}
+		}
+	}
+	s.stripLast, s.stripShown = time.Time{}, 0
 }
 
 // publish copies the decoder's counters where stats() can read them.
@@ -857,12 +875,7 @@ func (s *videoStream) close() {
 	}
 	s.queue.close()
 	<-s.done
-	for index, pending := range s.stripPending {
-		if pending.frame != nil {
-			pending.frame.free()
-			s.stripPending[index] = pendingStrip{}
-		}
-	}
+	s.resetStrips()
 	s.closeAudio()
 }
 
