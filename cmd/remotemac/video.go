@@ -396,6 +396,12 @@ type presenter interface {
 	present(frame *videoFrame) outputKind
 }
 
+// stripPresenter shows one horizontal strip of a High Performance picture: the Mac
+// cuts the picture into bands, one RTP stream each, and the screen stacks them.
+type stripPresenter interface {
+	presentStrip(frame *videoFrame, band, bands, y int) outputKind
+}
+
 // videoEventKind is what a stream tells its session.
 type videoEventKind int
 
@@ -460,6 +466,16 @@ type videoStream struct {
 	started bool
 	snap    videoStats
 	last    time.Time
+	// stripPending holds the latest strip of each band, with the RTP timestamp it
+	// belongs to: the bands of one picture share it, so a picture reaches the
+	// screen in one draw even when the network delivers the bands out of order.
+	stripPending [16]pendingStrip
+}
+
+// pendingStrip is one decoded band waiting for the rest of its picture.
+type pendingStrip struct {
+	timestamp int64
+	frame     *videoFrame
 }
 
 // queueDepth is how many access units may wait for the decoder. At 60 Hz that is about
@@ -495,10 +511,6 @@ func (s *videoStream) event(event videoEvent) {
 }
 
 func (s *videoStream) VideoFormat(format media.VideoFormat) {
-	if format.Bands != 1 {
-		s.event(videoEvent{Kind: videoFailed, Text: "the stream is cut into " + strconv.Itoa(format.Bands) + " strips"})
-		return
-	}
 	if !streamSupported(format.Color, s.hdr, s.chroma444) {
 		s.event(videoEvent{Kind: videoFailed, Text: "the stream is " + strconv.Itoa(format.Color.BitDepth) + " bit, chroma " + strconv.Itoa(format.Color.ChromaFormat)})
 		return
@@ -519,7 +531,7 @@ func (s *videoStream) VideoFormat(format media.VideoFormat) {
 }
 
 func (s *videoStream) VideoAccessUnit(unit media.VideoAccessUnit) {
-	if unit.Bands != 1 || len(unit.Data) == 0 {
+	if len(unit.Data) == 0 {
 		return
 	}
 	s.lastUnit.Store(time.Now().UnixNano())
@@ -723,16 +735,35 @@ func (s *videoStream) decodeUnit(item videoItem) {
 		if frame == nil {
 			break
 		}
-		s.show(frame)
+		s.show(frame, unit)
 	}
 	s.publish(dec)
 }
 
-func (s *videoStream) show(frame *videoFrame) {
+func (s *videoStream) show(frame *videoFrame, unit *media.VideoAccessUnit) {
 	if s.tracker.changed(frame.UnitBytes) {
 		s.changes.Add(1)
 	}
-	output := s.out.present(frame)
+	var output outputKind
+	if unit.Bands > 1 {
+		strips, ok := s.out.(stripPresenter)
+		if !ok || unit.Band < 0 || unit.Band >= 16 || unit.Bands > 16 {
+			frame.free()
+			return
+		}
+		batch, ready := s.addStrip(unit.Band, unit.Timestamp, unit.Bands, frame)
+		if !ready {
+			return
+		}
+		for band := 0; band < unit.Bands; band++ {
+			picture := batch[band]
+			if result := strips.presentStrip(picture, band, unit.Bands, band*picture.Height); result != outputNone {
+				output = result
+			}
+		}
+	} else {
+		output = s.out.present(frame)
+	}
 	s.access.Lock()
 	first := !s.started && output != outputNone
 	if first {
@@ -747,6 +778,29 @@ func (s *videoStream) show(frame *videoFrame) {
 	if first {
 		s.event(videoEvent{Kind: videoFirstPicture})
 	}
+}
+
+// addStrip files one decoded band and, once every band of its picture is there,
+// returns the strips in band order. The bands share the RTP timestamp, so a picture
+// completes even when the network delivers its strips out of order.
+func (s *videoStream) addStrip(band int, timestamp int64, bands int, frame *videoFrame) ([16]*videoFrame, bool) {
+	var batch [16]*videoFrame
+	s.access.Lock()
+	defer s.access.Unlock()
+	if old := s.stripPending[band].frame; old != nil {
+		old.free()
+	}
+	s.stripPending[band] = pendingStrip{timestamp: timestamp, frame: frame}
+	for index := 0; index < bands; index++ {
+		if s.stripPending[index].frame == nil || s.stripPending[index].timestamp != timestamp {
+			return batch, false
+		}
+	}
+	for index := 0; index < bands; index++ {
+		batch[index] = s.stripPending[index].frame
+		s.stripPending[index] = pendingStrip{}
+	}
+	return batch, true
 }
 
 // publish copies the decoder's counters where stats() can read them.
@@ -803,6 +857,12 @@ func (s *videoStream) close() {
 	}
 	s.queue.close()
 	<-s.done
+	for index, pending := range s.stripPending {
+		if pending.frame != nil {
+			pending.frame.free()
+			s.stripPending[index] = pendingStrip{}
+		}
+	}
 	s.closeAudio()
 }
 

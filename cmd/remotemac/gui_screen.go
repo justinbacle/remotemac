@@ -229,6 +229,35 @@ func (s *screenView) present(frame *videoFrame) outputKind {
 	return outputMemory
 }
 
+// presentStrip shows one horizontal strip of the Mac's High Performance picture: the
+// frame is freed, and the widget stacks the strips into the viewport. Each strip keeps
+// its own texture, so a GPU picture still reaches GTK as a DMA-BUF where the display
+// takes it.
+func (s *screenView) presentStrip(frame *videoFrame, band, bands, y int) outputKind {
+	defer frame.free()
+	var output C.OssOutput
+	texture := C.oss_frame_texture(frame.c, C.gdk_display_get_default(), boolToC(s.dmabuf), &s.dmabufFailures, &output)
+	if texture == nil {
+		return outputNone
+	}
+	present := C.OssPresent{
+		src_width:   C.int(s.width),
+		src_height:  C.int(s.height),
+		received_us: frame.info.received_us,
+		decoded_us:  frame.info.decoded_us,
+		decode_us:   frame.info.decode_us,
+		output:      output,
+	}
+	C.oss_screen_present_strip(s.c, texture, C.int(band), C.int(bands), C.int(y), &present)
+	switch output {
+	case C.OSS_OUTPUT_DMABUF:
+		return outputDMABuf
+	case C.OSS_OUTPUT_COPY:
+		return outputCopy
+	}
+	return outputMemory
+}
+
 // screenVideo is what the widget knows about the video it draws.
 type screenVideo struct {
 	Active                      bool

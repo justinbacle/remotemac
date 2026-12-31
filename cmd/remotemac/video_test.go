@@ -528,14 +528,13 @@ func TestStreamFailsWhenNoDecoderWorks(t *testing.T) {
 	})
 }
 
-// A stream the viewer did not ask for (bands, 10 bit) is refused without opening a decoder.
+// A stream the viewer did not ask for (10 bit, 4:4:4) is refused without opening a decoder.
 func TestStreamRefusesFormatsItDidNotOffer(t *testing.T) {
 	clip := builtinClip(t)
 	plan := planVideo(videoSoftware, videoCaps{HEVCSoftware: true}, true)
 	cases := map[string]func(*media.VideoFormat){
-		"four bands": func(f *media.VideoFormat) { f.Bands = 4 },
-		"ten bit":    func(f *media.VideoFormat) { f.Color.BitDepth = 10 },
-		"4:4:4":      func(f *media.VideoFormat) { f.Color.ChromaFormat = 3 },
+		"ten bit": func(f *media.VideoFormat) { f.Color.BitDepth = 10 },
+		"4:4:4":   func(f *media.VideoFormat) { f.Color.ChromaFormat = 3 },
 	}
 	for name, change := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -737,3 +736,29 @@ func TestStreamKnowsHowLongItHasBeenQuiet(t *testing.T) {
 
 // noSound is a Mac that sends no sound: the server then answers without an audio stream.
 func noSound() (media.ServerAudioSource, error) { return nil, media.ErrAudioUnsupported }
+
+// The strips of one High Performance picture arrive out of order: each is filed by its
+// band, and the picture is presented once every band with the same timestamp is there.
+func TestStripsWaitForTheirBands(t *testing.T) {
+	plan := planVideo(videoSoftware, videoCaps{HEVCSoftware: true}, true)
+	stream := newVideoStream(quiet, plan, "", 1, &countingPresenter{}, nil)
+	defer stream.close()
+	frame := func() *videoFrame { return &videoFrame{} }
+	first := frame()
+	if batch, ready := stream.addStrip(1, 100, 4, first); ready {
+		t.Fatalf("band 1 alone completed a picture: %v", batch)
+	}
+	if batch, ready := stream.addStrip(3, 100, 4, frame()); ready {
+		t.Fatalf("two bands completed a picture: %v", batch)
+	}
+	if _, ready := stream.addStrip(0, 100, 4, frame()); ready {
+		t.Fatal("three bands completed a picture")
+	}
+	batch, ready := stream.addStrip(2, 100, 4, frame())
+	if !ready || batch[0] == nil || batch[1] != first || batch[2] == nil || batch[3] == nil {
+		t.Fatalf("the complete picture came back as %v (ready %v)", batch, ready)
+	}
+	if _, ready := stream.addStrip(0, 200, 4, frame()); ready {
+		t.Fatal("a newer picture completed with the old strips")
+	}
+}
